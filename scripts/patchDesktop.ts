@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createWriteStream, openAsBlob } from "node:fs";
-import { mkdir, mkdtemp, rename, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -16,9 +16,12 @@ import {
     isPlatform,
     type platforms
 } from "../src/desktop/download.ts";
+import type { Progress } from "../src/shared/progress.ts";
+import { compressFile, type Entry, pack } from "../src/shared/zip.ts";
 import { writeArchive } from "./lib/archiveOutput.ts";
 import { checkOutput } from "./lib/output.ts";
 import { createProgressDisplay, trackBytes } from "./lib/progress.ts";
+import { resignMacAppsInDirectory } from "./macosSign.ts";
 
 const progress = createProgressDisplay();
 
@@ -46,13 +49,61 @@ async function extractDesktop(
     }
 }
 
+async function zipDirectory(root: string, status: string, onProgress: (progress: Progress) => void) {
+    const files: { name: string; path: string; size: number; unixMode: number }[] = [];
+
+    async function walk(directory: string, prefix: string) {
+        const entries = (await readdir(directory, { withFileTypes: true })).sort((a, b) =>
+            a.name.localeCompare(b.name)
+        );
+        for (const entry of entries) {
+            const fullPath = join(directory, entry.name);
+            const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
+            if (entry.isDirectory()) {
+                await walk(fullPath, relativePath);
+            } else if (entry.isFile()) {
+                const info = await stat(fullPath);
+                files.push({
+                    name: relativePath,
+                    path: fullPath,
+                    size: info.size,
+                    unixMode: 0o100000 | (info.mode & 0o777)
+                });
+            } else {
+                throw new Error(`Unsupported file type in bundle: ${relativePath}`);
+            }
+        }
+    }
+
+    await walk(root, "");
+    const total = Math.max(
+        1,
+        files.reduce((sum, file) => sum + file.size, 0)
+    );
+    let completed = 0;
+    const entries: Entry[] = [];
+    for (const file of files) {
+        const blob = await openAsBlob(file.path);
+        entries.push(
+            await compressFile(file.name, blob.stream(), file.unixMode, bytesRead => {
+                onProgress({ status, completed: completed + bytesRead, total });
+            })
+        );
+        completed += file.size;
+    }
+
+    const { files: data, directory: centralDirectory, end } = pack(entries);
+    return new Blob([data, centralDirectory, end], { type: "application/zip" });
+}
+
 async function writeDesktopDirectory(
     tar: Blob,
     platform: keyof typeof platforms,
     arch: keyof typeof architectures,
     destination: string,
     force: boolean,
-    options: DesktopPatchOptions
+    options: DesktopPatchOptions,
+    resign: boolean
 ) {
     const stagingDirectory = await mkdtemp(join(dirname(destination), ".discord-phoenix-"));
     const staging = join(stagingDirectory, "app");
@@ -60,6 +111,9 @@ async function writeDesktopDirectory(
     let keepBackup = false;
     try {
         await extractDesktop(tar, platform, arch, staging, options);
+        if (resign) {
+            await resignMacAppsInDirectory(staging, name => progress.message(`Re-signing ${name}…`));
+        }
         const replacing = checkOutput(destination, force, "directory");
         if (replacing) {
             await rename(destination, backup);
@@ -83,6 +137,33 @@ async function writeDesktopDirectory(
         if (!keepBackup) {
             await rm(stagingDirectory, { recursive: true, force: true });
         }
+    }
+}
+
+async function writeDesktopZip(
+    tar: Blob,
+    platform: keyof typeof platforms,
+    arch: keyof typeof architectures,
+    destination: string,
+    force: boolean,
+    options: DesktopPatchOptions,
+    resign: boolean
+) {
+    const stagingDirectory = await mkdtemp(join(dirname(destination), ".discord-phoenix-"));
+    try {
+        const staging = join(stagingDirectory, "app");
+        await extractDesktop(tar, platform, arch, staging, options);
+        if (resign) {
+            await resignMacAppsInDirectory(staging, name => progress.message(`Re-signing ${name}…`));
+        }
+        const compressStatus = "Compressing the app…";
+        progress.message(compressStatus);
+        const archive = await zipDirectory(staging, compressStatus, progress.update);
+        const writeStatus = "Writing the ZIP";
+        progress.message(writeStatus);
+        await writeArchive(archive, destination, force, writeStatus, progress.update);
+    } finally {
+        await rm(stagingDirectory, { recursive: true, force: true });
     }
 }
 
@@ -221,19 +302,23 @@ Saves the patched app to a directory. Use --output FILE.zip to write a ZIP.
                 console.warn(message);
             }
         };
-        if (zip) {
+        const canResignMacApp = platform === "osx" && process.platform === "darwin";
+        if (zip && !canResignMacApp) {
             progress.message("Patching and compressing the app…");
             const archive = await desktopZip(tar, platform, arch, options);
             const writeStatus = "Writing the ZIP";
             progress.message(writeStatus);
             await writeArchive(archive, destination, values.force, writeStatus, progress.update);
+        } else if (zip) {
+            progress.message("Patching and compressing the app…");
+            await writeDesktopZip(tar, platform, arch, destination, values.force, options, canResignMacApp);
         } else {
             progress.message("Patching and extracting the app…");
-            await writeDesktopDirectory(tar, platform, arch, destination, values.force, options);
+            await writeDesktopDirectory(tar, platform, arch, destination, values.force, options, canResignMacApp);
         }
         progress.update({ status: "Desktop patch complete", completed: 1, total: 1 });
         progress.finish();
-        if (platform === "osx") {
+        if (platform === "osx" && !canResignMacApp) {
             console.warn("Patching invalidates Discord's code signature. macOS may refuse to run the modified app.");
         }
         console.log(output);
